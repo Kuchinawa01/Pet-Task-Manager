@@ -1,11 +1,13 @@
-import React, { memo, useEffect } from 'react';
-import { StyleSheet, Text, View, Image } from 'react-native';
+import React, { memo, useEffect, useState } from 'react';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
   Easing,
   FadeIn,
   ZoomIn,
   cancelAnimation,
   interpolate,
+  runOnJS,
   useAnimatedStyle,
   useSharedValue,
   withDelay,
@@ -17,21 +19,60 @@ import Animated, {
 import { PET_MOOD } from './usePetMood';
 import { colors, fonts, radii, softShadow, spacing } from '../../theme';
 
-/**
- * PetWidget — componente APRESENTACIONAL puro.
- * Recebe (pet, mood) e não sabe de tarefas, storage ou regras de negócio.
- * Quem decide o mood é a máquina de estados (usePetMood).
- */
-export const PetWidget = memo(function PetWidget({ pet, mood, remaining, total }) {
+const PET_PAT_LINES = [
+  'Opa! Carinho no momento certo 🐾',
+  'Ronronando por aqui! ✨',
+  'Adorei esse carinho! 💕',
+  'Pronto para mais uma tarefa!',
+];
+
+const SWIPE_THRESHOLD = 48;
+const SWIPE_VELOCITY = 550;
+
+export const PetWidget = memo(function PetWidget({
+  pet,
+  mood,
+  remaining,
+  total,
+  onPetPress,
+  onSwipePet,
+  petPulseSignal = 0,
+}) {
   const { motion } = pet;
   const y = useSharedValue(0);
   const rotate = useSharedValue(0);
   const scale = useSharedValue(1);
+  const cardTranslateX = useSharedValue(0);
 
-  // Uma animação por estado. O cleanup cancela a anterior → sem animações "fantasmas" empilhadas.
+  const [pattedActive, setPattedActive] = useState(false);
+  const [patLine, setPatLine] = useState(PET_PAT_LINES[0]);
+
+  useEffect(() => {
+    if (petPulseSignal === 0) return;
+    setPatLine(PET_PAT_LINES[petPulseSignal % PET_PAT_LINES.length]);
+    setPattedActive(true);
+    scale.value = withSequence(
+      withSpring(1.18, { damping: 6, stiffness: 260 }),
+      withSpring(1, { damping: 10 })
+    );
+    rotate.value = withSequence(
+      withTiming(-10, { duration: 90 }),
+      withTiming(10, { duration: 90 }),
+      withTiming(0, { duration: 110 })
+    );
+    const timer = setTimeout(() => setPattedActive(false), 1400);
+    return () => clearTimeout(timer);
+  }, [petPulseSignal, scale, rotate]);
+
+  useEffect(() => {
+    cardTranslateX.value = withSequence(
+      withTiming(0, { duration: 1 }),
+      withSpring(0, { damping: 18, stiffness: 240 })
+    );
+  }, [pet.id, cardTranslateX]);
+
   useEffect(() => {
     if (mood === PET_MOOD.IDLE) {
-      // Atenção: pulinho + balanço contínuos (energia definida pelo pet)
       y.value = withRepeat(
         withSequence(
           withTiming(-motion.idleAmp, { duration: motion.idlePeriod, easing: Easing.out(Easing.quad) }),
@@ -49,7 +90,6 @@ export const PetWidget = memo(function PetWidget({ pet, mood, remaining, total }
       );
       scale.value = withTiming(1, { duration: 200 });
     } else if (mood === PET_MOOD.REWARD) {
-      // Comemoração: N pulos com giro + "squash" de escala
       y.value = withRepeat(
         withSequence(
           withTiming(-motion.hopHeight, { duration: 170, easing: Easing.out(Easing.quad) }),
@@ -64,8 +104,7 @@ export const PetWidget = memo(function PetWidget({ pet, mood, remaining, total }
       );
       scale.value = withSequence(withSpring(1.15, { damping: 6 }), withSpring(1));
     } else {
-      // Cozy: encolhe no chão e "respira" bem devagar
-      y.value = withTiming(6, { duration: 600 });
+      y.value = withTiming(5, { duration: 600 });
       rotate.value = withTiming(0, { duration: 600 });
       scale.value = withRepeat(
         withSequence(
@@ -82,11 +121,38 @@ export const PetWidget = memo(function PetWidget({ pet, mood, remaining, total }
     };
   }, [mood, pet.id, motion, y, rotate, scale]);
 
+  const panGesture = Gesture.Pan()
+    .activeOffsetX([-18, 18])
+    .failOffsetY([-14, 14])
+    .onUpdate((e) => {
+      cardTranslateX.value = e.translationX * 0.45;
+    })
+    .onEnd((e) => {
+      const goNext =
+        e.translationX < -SWIPE_THRESHOLD ||
+        (e.velocityX < -SWIPE_VELOCITY && e.translationX < -24);
+      const goPrev =
+        e.translationX > SWIPE_THRESHOLD ||
+        (e.velocityX > SWIPE_VELOCITY && e.translationX > 24);
+
+      cardTranslateX.value = withSpring(0, { damping: 18, stiffness: 260 });
+
+      if (goNext && onSwipePet) {
+        runOnJS(onSwipePet)(1);
+      } else if (goPrev && onSwipePet) {
+        runOnJS(onSwipePet)(-1);
+      }
+    });
+
   const spriteStyle = useAnimatedStyle(() => ({
     transform: [{ translateY: y.value }, { rotate: `${rotate.value}deg` }, { scale: scale.value }],
   }));
 
-  const message =
+  const cardAnimStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: cardTranslateX.value }],
+  }));
+
+  const baseMessage =
     mood === PET_MOOD.REWARD
       ? pet.lines.reward()
       : mood === PET_MOOD.COZY
@@ -95,48 +161,56 @@ export const PetWidget = memo(function PetWidget({ pet, mood, remaining, total }
           ? pet.lines.empty()
           : pet.lines.idle(remaining);
 
+  const message = pattedActive ? patLine : baseMessage;
+
   return (
-    <View style={[styles.card, { backgroundColor: pet.tint }]}>
-      <View style={styles.stage}>
-        {/* Renderiza a imagem do mascote baseada no estado atual (idle, reward, cozy) */}
-        <Animated.View style={spriteStyle}>
-          <Animated.Image
-            key={mood}
-            entering={ZoomIn.duration(220)}
-            source={pet.sprites[mood]}
-            style={styles.sprite}
-            resizeMode="contain"
-          />
-        </Animated.View>
-
-        {mood === PET_MOOD.REWARD && (
-          <View pointerEvents="none" style={styles.fx}>
-            {[0, 1, 2].map((i) => (
-              <Heart key={i} index={i} />
-            ))}
-          </View>
-        )}
-        {mood === PET_MOOD.COZY && <Zzz />}
-      </View>
-
-      <View style={styles.info}>
-        <Text style={styles.name}>{pet.name}</Text>
-        <Text style={styles.personality}>{pet.personality}</Text>
-        {/* key na mensagem → fade-in a cada troca de estado; liveRegion avisa leitores de tela */}
-        <Animated.Text
-          key={message}
-          entering={FadeIn.duration(250)}
-          style={styles.message}
-          accessibilityLiveRegion="polite"
+    <GestureDetector gesture={panGesture}>
+      <Animated.View style={cardAnimStyle}>
+        <Pressable
+          onPress={onPetPress}
+          accessibilityRole="button"
+          accessibilityLabel={`Interagir com ${pet.name}. Arraste para os lados para trocar de pet.`}
+          style={[styles.card, { backgroundColor: pet.tint }]}
         >
-          {message}
-        </Animated.Text>
-      </View>
-    </View>
+          <View style={styles.stage}>
+            <Animated.View style={spriteStyle}>
+              <Animated.Image
+                key={mood}
+                entering={ZoomIn.duration(220)}
+                source={pet.sprites[mood]}
+                style={styles.sprite}
+                resizeMode="contain"
+              />
+            </Animated.View>
+
+            {(mood === PET_MOOD.REWARD || pattedActive) && (
+              <View pointerEvents="none" style={styles.fx}>
+                {[0, 1, 2].map((i) => (
+                  <Heart key={`${petPulseSignal}-${i}`} index={i} />
+                ))}
+              </View>
+            )}
+            {mood === PET_MOOD.COZY && !pattedActive && <Zzz />}
+          </View>
+
+          <View style={styles.info}>
+            <Text style={styles.name}>{pet.name}</Text>
+            <Text style={styles.personality}>{pet.personality}</Text>
+            <Animated.Text
+              key={message}
+              entering={FadeIn.duration(250)}
+              style={styles.message}
+              accessibilityLiveRegion="polite"
+            >
+              {message}
+            </Animated.Text>
+          </View>
+        </Pressable>
+      </Animated.View>
+    </GestureDetector>
   );
 });
 
-/** Coração que sobe, abre em leque e some. Escalonado por `index`. */
 function Heart({ index }) {
   const p = useSharedValue(0);
   useEffect(() => {
@@ -146,16 +220,15 @@ function Heart({ index }) {
   const style = useAnimatedStyle(() => ({
     opacity: interpolate(p.value, [0, 0.15, 0.8, 1], [0, 1, 1, 0]),
     transform: [
-      { translateY: -70 * p.value },
-      { translateX: (index - 1) * 28 * p.value },
-      { scale: 0.6 + 0.6 * p.value },
+      { translateY: -56 * p.value },
+      { translateX: (index - 1) * 24 * p.value },
+      { scale: 0.6 + 0.55 * p.value },
     ],
   }));
 
   return <Animated.Text style={[styles.heart, style]}>{['💗', '💖', '💕'][index % 3]}</Animated.Text>;
 }
 
-/** "z Z z" flutuando — sinaliza o estado cozy. */
 function Zzz() {
   const t = useSharedValue(0);
   useEffect(() => {
@@ -165,7 +238,7 @@ function Zzz() {
 
   const style = useAnimatedStyle(() => ({
     opacity: interpolate(t.value, [0, 0.2, 0.8, 1], [0, 1, 1, 0]),
-    transform: [{ translateY: -30 * t.value }, { translateX: 14 * t.value }],
+    transform: [{ translateY: -24 * t.value }, { translateX: 12 * t.value }],
   }));
 
   return <Animated.Text style={[styles.zzz, style]}>z Z z</Animated.Text>;
@@ -176,27 +249,28 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.md,
-    padding: spacing.md,
+    paddingVertical: 12,
+    paddingHorizontal: spacing.md,
     borderRadius: radii.lg,
     ...softShadow(),
   },
   stage: {
-    width: 104,
-    height: 104,
+    width: 82,
+    height: 82,
     borderRadius: radii.pill,
     backgroundColor: 'rgba(255,255,255,0.7)',
     alignItems: 'center',
     justifyContent: 'center',
   },
-  sprite: { 
-    width: 76, 
-    height: 76 
+  sprite: {
+    width: 60,
+    height: 60,
   },
   fx: { ...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center' },
-  heart: { position: 'absolute', fontSize: 22 },
-  zzz: { position: 'absolute', top: 6, right: 8, fontFamily: fonts.black, fontSize: 16, color: colors.inkSoft },
+  heart: { position: 'absolute', fontSize: 18 },
+  zzz: { position: 'absolute', top: 4, right: 6, fontFamily: fonts.black, fontSize: 14, color: colors.inkSoft },
   info: { flex: 1 },
-  name: { fontFamily: fonts.black, fontSize: 20, color: colors.ink },
-  personality: { fontFamily: fonts.bold, fontSize: 12, color: colors.inkSoft, marginBottom: 6 },
-  message: { fontFamily: fonts.bold, fontSize: 14, lineHeight: 20, color: colors.ink },
+  name: { fontFamily: fonts.black, fontSize: 19, color: colors.ink },
+  personality: { fontFamily: fonts.bold, fontSize: 12, color: colors.inkSoft, marginBottom: 4 },
+  message: { fontFamily: fonts.bold, fontSize: 13.5, lineHeight: 19, color: colors.ink },
 });
