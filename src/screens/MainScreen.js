@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FlatList,
   Keyboard,
@@ -13,6 +13,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { colors, fonts, spacing } from '../theme';
 import { haptics } from '../shared/services/haptics';
+import { ensureNotificationPermissions } from '../shared/services/notifications';
 import { usePersistentState } from '../shared/hooks/usePersistentState';
 import { formatDayHeader, todayKey, useTasks } from '../features/tasks/useTasks';
 import { TaskItem } from '../features/tasks/TaskItem';
@@ -25,6 +26,12 @@ import { CalendarStrip } from '../components/CalendarStrip';
 
 const keyExtractor = (t) => t.id;
 
+/**
+ * MainScreen = ORQUESTRADORA. Liga três mundos independentes:
+ *   tarefas (domínio)  →  máquina do pet (derivação)  →  UI (apresentação)
+ * e é o único lugar que sabe QUANDO disparar haptics e recompensas — assim
+ * TaskItem e PetWidget continuam burros e reutilizáveis.
+ */
 export default function MainScreen() {
   const [selectedDay, setSelectedDay] = useState(() => todayKey());
   const { tasks, stats, daysWithTasks, hydrated, addTask, toggleTask, removeTask } =
@@ -37,16 +44,23 @@ export default function MainScreen() {
   const pet = PETS[petId] ?? PETS[DEFAULT_PET_ID];
   const mood = usePetMood({ total: stats.total, done: stats.done, rewardSignal });
 
+  useEffect(() => {
+    void ensureNotificationPermissions();
+  }, []);
+
+  // Ref com o snapshot mais recente: permite que handleToggle/handleDelete sejam
+  // ESTÁVEIS (deps fixas). Se dependessem de `tasks`, mudariam a cada toggle e
+  // quebrariam o React.memo de todas as linhas.
   const latest = useRef({ tasks, stats });
   latest.current = { tasks, stats };
 
   const handleAdd = useCallback(
     (text, meta) => {
-      const added = addTask(text, meta);
+      const added = addTask(text, { ...meta, petName: pet.name });
       if (added) haptics.add();
       return added;
     },
-    [addTask]
+    [addTask, pet.name]
   );
 
   const handleToggle = useCallback(
@@ -58,10 +72,11 @@ export default function MainScreen() {
       toggleTask(id);
 
       if (task.done) {
-        haptics.tap();
+        haptics.tap(); // desmarcou: feedback discreto, sem festa
         return;
       }
-      setRewardSignal((n) => n + 1);
+      setRewardSignal((n) => n + 1); // dispara o estado REWARD do pet
+      // Concluiu a última pendente → vibração de sucesso; senão, tap leve.
       if (s.done + 1 === s.total) haptics.success();
       else haptics.check();
     },
@@ -74,6 +89,7 @@ export default function MainScreen() {
       const task = current.find((t) => t.id === id);
       removeTask(id);
 
+      // Apagar a última pendente também "zera" o dia.
       const pendingAfter = s.remaining - (task && !task.done ? 1 : 0);
       if (task && !task.done && pendingAfter === 0 && s.total - 1 > 0) haptics.success();
       else haptics.remove();
@@ -109,6 +125,7 @@ export default function MainScreen() {
     [pet.accent, handleToggle, handleDelete]
   );
 
+  // Evita "flash" com dados padrão antes da leitura do disco.
   if (!hydrated || !petReady) return null;
 
   const isViewingToday = selectedDay === todayKey();
@@ -119,6 +136,8 @@ export default function MainScreen() {
         style={styles.flex}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
+        {/* Tocar em qualquer área "vazia" fecha o teclado. A lista cuida do seu
+            próprio dismiss via keyboardDismissMode="on-drag". */}
         <TouchableWithoutFeedback onPress={Keyboard.dismiss} accessible={false}>
           <View style={styles.flex}>
             <View style={styles.header}>

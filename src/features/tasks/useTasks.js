@@ -1,5 +1,9 @@
 import { useCallback, useMemo } from 'react';
 import { usePersistentState } from '../../shared/hooks/usePersistentState';
+import {
+  cancelTaskNotification,
+  scheduleTaskNotification,
+} from '../../shared/services/notifications';
 
 const STORAGE_KEY = 'cozy:tasks:v1';
 
@@ -38,46 +42,85 @@ export const formatDayHeader = (dayKey) => {
 
 /**
  * Camada de domínio das tarefas.
- * Modelo: { id, title, done, day, time, createdAt }
+ * Modelo: { id, title, done, day, time, notificationId, createdAt }
  */
 export function useTasks(selectedDay = todayKey()) {
   const [allTasks, setAllTasks, hydrated] = usePersistentState(STORAGE_KEY, []);
 
   const addTask = useCallback(
-    (title, options = {}) => {
+    async (title, options = {}) => {
       const clean = String(title || '').trim();
       if (!clean) return false;
 
       const targetDay = options.day || selectedDay || todayKey();
       const cleanTime = options.time && /^\d{2}:\d{2}$/.test(options.time) ? options.time : null;
+      const taskId = makeId();
 
       setAllTasks((prev) => [
         {
-          id: makeId(),
+          id: taskId,
           title: clean,
           done: false,
           day: targetDay,
           time: cleanTime,
+          notificationId: null,
           createdAt: Date.now(),
         },
         ...prev,
       ]);
+
+      if (cleanTime) {
+        const notificationId = await scheduleTaskNotification({
+          title: clean,
+          day: targetDay,
+          time: cleanTime,
+          petName: options.petName,
+        });
+        if (notificationId) {
+          setAllTasks((prev) =>
+            prev.map((t) => (t.id === taskId ? { ...t, notificationId } : t))
+          );
+        }
+      }
+
       return true;
     },
     [setAllTasks, selectedDay]
   );
 
   const toggleTask = useCallback(
-    (id) => setAllTasks((prev) => prev.map((t) => (t.id === id ? { ...t, done: !t.done } : t))),
+    (id) => {
+      setAllTasks((prev) =>
+        prev.map((t) => {
+          if (t.id !== id) return t;
+          const nextDone = !t.done;
+          if (nextDone && t.notificationId) {
+            void cancelTaskNotification(t.notificationId);
+          }
+          return {
+            ...t,
+            done: nextDone,
+            notificationId: nextDone ? null : t.notificationId,
+          };
+        })
+      );
+    },
     [setAllTasks]
   );
 
   const removeTask = useCallback(
-    (id) => setAllTasks((prev) => prev.filter((t) => t.id !== id)),
+    (id) => {
+      setAllTasks((prev) => {
+        const target = prev.find((t) => t.id === id);
+        if (target?.notificationId) {
+          void cancelTaskNotification(target.notificationId);
+        }
+        return prev.filter((t) => t.id !== id);
+      });
+    },
     [setAllTasks]
   );
 
-  // Pendentes primeiro; concluídas "afundam"; se houver horário, ordena por hora entre itens do mesmo status.
   const tasks = useMemo(() => {
     const targetDay = selectedDay || todayKey();
     return allTasks
